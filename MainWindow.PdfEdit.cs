@@ -142,12 +142,7 @@ namespace PDFProcessor
             if (pdfEditor == null || editBusy) return Task.FromResult(false);
             int page = editPageIndex;
             var bytes = editCurrentBytes;
-            if (bytes == null)
-            {
-                using var stream = new MemoryStream();
-                pdfEditor.Document.Save(stream, false);
-                bytes = stream.ToArray();
-            }
+            if (bytes == null) bytes = PdfSaving.SaveToBytes(pdfEditor.Document);
             bool recognize = !editOcrPages.ContainsKey(page) && EditAutoOcrEnabled;
             return PrepareEditAsync(PageBuilder(bytes, page, editOcrHidden), null, recognize);
         }

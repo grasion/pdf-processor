@@ -24,7 +24,12 @@ namespace PDFProcessor
             internal double Advance;
         }
 
-        internal void ReplaceSentence(int pageIndex, PdfSentence sentence, string text)
+        /// <param name="lineLimits">
+        /// Optional line boxes (device points, one per sentence segment as in <see cref="PdfSentence.LineBounds"/>) the
+        /// text may grow into when it does not fit the original layout.
+        /// </param>
+        internal void ReplaceSentence(int pageIndex, PdfSentence sentence, string text,
+            IReadOnlyList<System.Drawing.RectangleF> lineLimits = null)
         {
             var pageRuns = GetRuns(pageIndex);
             if (sentence.Parts.Any(part => !pageRuns.Contains(part.Run)))
@@ -40,14 +45,52 @@ namespace PDFProcessor
                 if (length == 0) throw new InvalidOperationException($"원본 문장의 글꼴에 '{text[offset]}' 글자가 없습니다.");
                 offset += length;
             }
+            // Keep the original line layout when the text fits; otherwise let the last line, then every line, use the
+            // free space to its right.
+            var edits = Distribute(segments, text, null)
+                ?? (lineLimits == null ? null : Distribute(segments, text, index => index == segments.Count - 1 ? lineLimits : null))
+                ?? (lineLimits == null ? null : Distribute(segments, text, _ => lineLimits))
+                ?? throw new InvalidOperationException("수정한 문장이 원본 문장 영역보다 깁니다. 원본 배치를 유지하려면 문장을 조금 줄여주세요.");
+
+            // Validate every font and build every replacement before changing any page content.
+            var sequence = contents[pageIndex];
+            var plans = edits.GroupBy(edit => edit.Run).Select(group =>
+            {
+                var runEdits = group.OrderBy(edit => edit.Start).ToList();
+                return (Run: group.Key, Edits: runEdits, Index: sequence.IndexOf(group.Key.Operator),
+                    Operators: BuildSentenceOperators(group.Key, runEdits));
+            }).ToList();
+            foreach (var plan in plans.OrderByDescending(plan => plan.Index))
+            {
+                sequence.RemoveAt(plan.Index);
+                for (int index = 0; index < plan.Operators.Count; index++) sequence.Insert(plan.Index + index, plan.Operators[index]);
+                plan.Run.Operator = plan.Operators.Last();
+                foreach (var edit in plan.Edits.OrderByDescending(edit => edit.Start))
+                    plan.Run.Text = plan.Run.Text.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.Text);
+            }
+            WriteContent(pageIndex);
+        }
+
+        /// <summary>
+        /// Splits the text over the sentence segments (original lines and font runs). Each segment takes as much as fits
+        /// in its original width, or up to the right edge of its limit box when <paramref name="limitsOf"/> gives one for
+        /// a segment that ends its line. Returns null when the text does not fit.
+        /// </summary>
+        private static List<SentenceEdit> Distribute(List<PdfSentenceSegment> segments, string text,
+            Func<int, IReadOnlyList<System.Drawing.RectangleF>> limitsOf)
+        {
             var edits = new List<SentenceEdit>();
             string remaining = text;
             for (int index = 0; index < segments.Count; index++)
             {
                 var segment = segments[index];
                 var first = segment.Parts[0];
-                // Keep every line within the width of its original sentence segment.
                 double capacity = SentenceAdvance(first.Run, segment.Text) * first.Run.FontSize / 1000;
+                bool endsLine = index + 1 == segments.Count || !PdfSentences.SameLine(segment.Bounds, segments[index + 1].Bounds);
+                var limits = limitsOf?.Invoke(index);
+                if (endsLine && limits != null && index < limits.Count && segment.Bounds.Width >= 1 &&
+                    limits[index].Right > segment.Bounds.Right)
+                    capacity *= (limits[index].Right - segment.Bounds.Left) / segment.Bounds.Width;
                 int count = 0;
                 while (count < remaining.Length)
                 {
@@ -71,26 +114,7 @@ namespace PDFProcessor
                 foreach (var part in segment.Parts.Skip(1))
                     edits.Add(new SentenceEdit { Run = part.Run, Start = part.Start, Length = part.Length, Text = "" });
             }
-            if (remaining.Length > 0)
-                throw new InvalidOperationException("수정한 문장이 원본 문장 영역보다 깁니다. 원본 배치를 유지하려면 문장을 조금 줄여주세요.");
-
-            // Validate every font and build every replacement before changing any page content.
-            var sequence = contents[pageIndex];
-            var plans = edits.GroupBy(edit => edit.Run).Select(group =>
-            {
-                var runEdits = group.OrderBy(edit => edit.Start).ToList();
-                return (Run: group.Key, Edits: runEdits, Index: sequence.IndexOf(group.Key.Operator),
-                    Operators: BuildSentenceOperators(group.Key, runEdits));
-            }).ToList();
-            foreach (var plan in plans.OrderByDescending(plan => plan.Index))
-            {
-                sequence.RemoveAt(plan.Index);
-                for (int index = 0; index < plan.Operators.Count; index++) sequence.Insert(plan.Index + index, plan.Operators[index]);
-                plan.Run.Operator = plan.Operators.Last();
-                foreach (var edit in plan.Edits.OrderByDescending(edit => edit.Start))
-                    plan.Run.Text = plan.Run.Text.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.Text);
-            }
-            Document.Pages[pageIndex].Contents.ReplaceContent(sequence);
+            return remaining.Length > 0 ? null : edits;
         }
 
         private static List<COperator> BuildSentenceOperators(PdfTextRun run, List<SentenceEdit> edits)

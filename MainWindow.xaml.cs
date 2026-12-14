@@ -20,7 +20,7 @@ namespace PDFProcessor
     public partial class MainWindow : Window
     {
         // 버전 정보
-        private const string APP_VERSION = "1.1.0";
+        private const string APP_VERSION = "1.1.1";
         private const string APP_NAME = "PDF 통합 처리기";
         private const string APP_COPYRIGHT = "Copyright © 2024";
 
@@ -699,7 +699,7 @@ aboutWindow.Content = panel;
 
                         string outputPath = Path.Combine(splitOutputFolder,
                             $"{baseName}_page_{i + 1}.pdf");
-                        outputDoc.Save(outputPath);
+                        PdfSaving.Save(outputDoc, outputPath);
                         outputDoc.Dispose();
 
                         SplitProgressBar.Value = i + 1;
@@ -735,7 +735,7 @@ aboutWindow.Content = panel;
                         fileCount++;
                         string outputPath = Path.Combine(splitOutputFolder,
                             $"{baseName}_part_{fileCount}_pages_{start + 1}-{end}.pdf");
-                        outputDoc.Save(outputPath);
+                        PdfSaving.Save(outputDoc, outputPath);
                         outputDoc.Dispose();
 
                         SplitProgressBar.Value = fileCount;
@@ -776,7 +776,7 @@ aboutWindow.Content = panel;
 
                     string outputPath = Path.Combine(splitOutputFolder,
                         $"{baseName}_pages_{startPage + 1}-{endPage}.pdf");
-                    outputDoc.Save(outputPath);
+                    PdfSaving.Save(outputDoc, outputPath);
                     outputDoc.Dispose();
 
                     SplitStatusLabel.Text = $"완료! 페이지 {startPage + 1}-{endPage}가 분할되었습니다.";
@@ -1421,7 +1421,7 @@ aboutWindow.Content = panel;
                 }
 
                 temporaryPath = Path.Combine(Path.GetDirectoryName(outputPath), $".merge-{Guid.NewGuid():N}.tmp");
-                outputDoc.Save(temporaryPath);
+                PdfSaving.Save(outputDoc, temporaryPath);
                 File.Move(temporaryPath, outputPath, true);
                 MergeFileName.Text = filename;
                 MergeStatusLabel.Text = $"완료 · {allPages.Count}페이지 · {SelectedMergePaper} / {SelectedMergeOrientation}";

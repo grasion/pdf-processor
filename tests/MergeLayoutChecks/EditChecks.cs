@@ -79,7 +79,150 @@ internal static class EditChecks
         Require(new PdfTextEditor(positionedReloaded).GetRuns(0)[0].Text == "한 글", "Spaces without an embedded space glyph survive a save");
         CheckEmbeddedKoreanFont();
         CheckSentences();
+        CheckFaithfulRewrite();
+        CheckFontChoice();
+        CheckCharacterByCharacterText();
         Console.WriteLine("PASS: PDF text editing, Tj/TJ, original font, ToUnicode mapping, unsupported glyph and undo checks.");
+    }
+
+    /// <summary>Editing text must not damage the rest of the page or produce invalid compressed streams.</summary>
+    private static void CheckFaithfulRewrite()
+    {
+        using var document = new PdfDocument();
+        var page = document.AddPage();
+        var font = new PdfDictionary(document);
+        font.Elements.SetName("/Type", "/Font");
+        font.Elements.SetName("/Subtype", "/Type1");
+        font.Elements.SetName("/BaseFont", "/Helvetica");
+        font.Elements.SetName("/Encoding", "/WinAnsiEncoding");
+        var fonts = new PdfDictionary(document);
+        fonts.Elements["/F1"] = font;
+        page.Resources.Elements["/Font"] = fonts;
+        // Marked content with an inline dictionary, a dash array, an escaped name and an inline image.
+        byte[] content = Encoding.Latin1.GetBytes(
+            "/Span <</MCID 0 /Lang (ko-KR)>> BDC BT /F1 18 Tf 40 700 Td (Hello World) Tj ET EMC\n" +
+            "q [3 1 1] 0 d 2 w 40 650 m 300 650 l S Q\n" +
+            "/Artifact#20X BMC EMC\n" +
+            "q 40 0 0 40 40 560 cm BI /W 2 /H 2 /BPC 8 /CS /G ID \u0000\u00ffEI EI Q\n");
+        var stream = new PdfDictionary(document);
+        stream.CreateStream(content);
+        document.Internals.AddObject(stream);
+        page.Contents.Elements.Clear();
+        page.Contents.Elements.Add(stream.Reference);
+        using var original = new MemoryStream();
+        document.Save(original, false);
+
+        using var editable = PdfReader.Open(new MemoryStream(original.ToArray()), PdfDocumentOpenMode.Modify);
+        var editor = new PdfTextEditor(editable);
+        using var rendered = PdfiumViewer.PdfDocument.Load(new MemoryStream(original.ToArray()));
+        var sentences = PdfSentences.Build(rendered, 0, PdfEditRegions.Build(rendered, 0, editor.GetRuns(0)));
+        editor.ReplaceSentence(0, sentences[0], "Hello PDF");
+        byte[] saved = PdfSaving.SaveToBytes(editable);
+
+        using var reloaded = PdfReader.Open(new MemoryStream(saved), PdfDocumentOpenMode.Modify);
+        string written = Encoding.Latin1.GetString(PdfPageContent.ReadBytes(reloaded.Pages[0]));
+        Require(written.Contains("<</MCID 0 /Lang (ko-KR)>>") && written.Contains("BDC"), "Marked content dictionary preserved: " + written);
+        Require(written.Contains("[3 1 1] 0 d"), "Dash array numbers stay separate: " + written);
+        Require(written.Contains("/Artifact#20X"), "Escaped name preserved: " + written);
+        Require(written.Contains("BI /W 2 /H 2 /BPC 8 /CS /G ID \u0000\u00ffEI EI"), "Inline image preserved: " + written);
+        using var check = PdfiumViewer.PdfDocument.Load(new MemoryStream(saved));
+        Require(check.GetPdfText(0).Contains("Hello PDF"), "Edited text rendered");
+
+        // Every Flate stream must be a complete zlib stream (PDFsharp's own encoder omits the end of the data).
+        foreach (var item in reloaded.Internals.GetAllObjects())
+        {
+            if (item is not PdfDictionary dictionary || dictionary.Stream == null) continue;
+            if (dictionary.Elements.GetName("/Filter") != "/FlateDecode") continue;
+            byte[] raw = dictionary.Stream.Value;
+            using var zlib = new System.IO.Compression.ZLibStream(new MemoryStream(raw), System.IO.Compression.CompressionMode.Decompress);
+            using var data = new MemoryStream();
+            zlib.CopyTo(data);
+            Require(PdfSaving.HasChecksum(raw, data.ToArray()), "Complete zlib stream with checksum");
+        }
+        Console.WriteLine("PASS: edited pages keep marked content, dash arrays, names and inline images; streams are valid zlib.");
+    }
+
+    /// <summary>
+    /// Some generators draw every character with its own text operator. Glyph boxes then have small gaps between
+    /// letters; those must not become spaces ("La pto p"), and a lone "." must stay in the sentence ("www.x.kr").
+    /// </summary>
+    private static void CheckCharacterByCharacterText()
+    {
+        using var document = new PdfDocument();
+        var page = document.AddPage();
+        var font = new PdfDictionary(document);
+        font.Elements.SetName("/Type", "/Font");
+        font.Elements.SetName("/Subtype", "/Type1");
+        font.Elements.SetName("/BaseFont", "/Helvetica");
+        font.Elements.SetName("/Encoding", "/WinAnsiEncoding");
+        var fonts = new PdfDictionary(document);
+        fonts.Elements["/F1"] = font;
+        page.Resources.Elements["/Font"] = fonts;
+        var content = new StringBuilder("BT /F1 14 Tf\n");
+        double x = 40;
+        foreach (char character in "Laptop Transfer Form www.etbs.co.kr")
+        {
+            if (character != ' ')
+                content.Append(FormattableString.Invariant($"1 0 0 1 {x:0.###} 700 Tm ({character}) Tj\n"));
+            x += StandardFontWidths.Get("/Helvetica", character, "/WinAnsiEncoding") * 14 / 1000;
+        }
+        content.Append("ET");
+        page.Contents.ReplaceContent(PdfSharp.Pdf.Content.ContentReader.ReadContent(Encoding.ASCII.GetBytes(content.ToString())));
+        using var saved = new MemoryStream();
+        document.Save(saved, false);
+        using var editable = PdfReader.Open(new MemoryStream(saved.ToArray()), PdfDocumentOpenMode.Modify);
+        using var rendered = PdfiumViewer.PdfDocument.Load(new MemoryStream(saved.ToArray()));
+        var sentences = PdfSentences.Build(rendered, 0, PdfEditRegions.Build(rendered, 0, new PdfTextEditor(editable).GetRuns(0)));
+        string text = string.Join(" | ", sentences.Select(sentence => sentence.Text));
+        Require(text == "Laptop Transfer Form www.etbs.co.kr", "Character-by-character text keeps its words and dots: " + text);
+
+        // Korean drawn one character at a time with an embedded font: Pdfium's extracted text has no spaces here.
+        using var korean = new PdfDocument();
+        var koreanPage = korean.AddPage();
+        using (var graphics = XGraphics.FromPdfPage(koreanPage))
+        {
+            var koreanFont = new XFont("OriginalKorean", 12);
+            double left = 40;
+            foreach (char character in "노트북 인계 요청서 확인")
+            {
+                if (character != ' ') graphics.DrawString(character.ToString(), koreanFont, XBrushes.Black, left, 100);
+                left += graphics.MeasureString(character.ToString(), koreanFont).Width;
+            }
+        }
+        using var koreanBytes = new MemoryStream();
+        korean.Save(koreanBytes, false);
+        using var koreanEditable = PdfReader.Open(new MemoryStream(koreanBytes.ToArray()), PdfDocumentOpenMode.Modify);
+        using var koreanRendered = PdfiumViewer.PdfDocument.Load(new MemoryStream(koreanBytes.ToArray()));
+        string koreanText = string.Join(" | ", PdfSentences.Build(koreanRendered, 0,
+            PdfEditRegions.Build(koreanRendered, 0, new PdfTextEditor(koreanEditable).GetRuns(0))).Select(sentence => sentence.Text));
+        Require(koreanText == "노트북 인계 요청서 확인", "Korean drawn character by character keeps word spaces: " + koreanText);
+        Console.WriteLine("PASS: text drawn character by character keeps word spacing and inline dots.");
+    }
+
+    private static void CheckFontChoice()
+    {
+        PdfFontResolver.EnsureInstalled();
+        Require(PdfFontResolver.CleanName("/ABCDEF+MalgunGothic-Bold") == "MalgunGothic-Bold", "Subset tag removed");
+        Require(PdfFontResolver.CleanName("/" + Encoding.Latin1.GetString(Encoding.UTF8.GetBytes("맑은 고딕"))) == "맑은 고딕", "Byte-encoded Korean font name decoded");
+        if (InstalledFonts.FindFamily("Malgun Gothic", 400) == null) { Console.WriteLine("SKIP: Malgun Gothic is not installed."); return; }
+        var same = PdfFontResolver.Choose("/ABCDEF+MalgunGothic", "수정된 한글", false);
+        Require(same.SameFont, "Installed original font is reused");
+        var bold = PdfFontResolver.Choose("/ABCDEF+MalgunGothicBold", "굵게", true);
+        Require(bold.SameFont && PdfFontResolver.FirstMissing(bold.Family, bold.Bold, "굵게") == null, "Bold original font face reused");
+        var korean = PdfFontResolver.Choose("/ABCDEF+UnknownSansFont", "한글", false);
+        Require(korean.Family == PdfFontResolver.DefaultFamily, "Unknown font falls back to Malgun Gothic");
+        if (InstalledFonts.FindFamily("Batang", 400) != null)
+            Require(PdfFontResolver.Choose("/ABCDEF+HYSinMyeongJo-Medium", "명조", false).DisplayName.Contains("바탕") ||
+                PdfFontResolver.Choose("/ABCDEF+HYSinMyeongJo-Medium", "명조", false).SameFont, "Serif Korean text stays serif");
+        // A face chosen this way must embed and render.
+        using var document = new PdfDocument();
+        var page = document.AddPage();
+        using (var graphics = XGraphics.FromPdfPage(page))
+            graphics.DrawString("수정된 한글", new XFont(same.Family, 14, XFontStyleEx.Regular, new XPdfFontOptions(PdfFontEncoding.Unicode)), XBrushes.Black, 40, 100);
+        byte[] bytes = PdfSaving.SaveToBytes(document);
+        using var rendered = PdfiumViewer.PdfDocument.Load(new MemoryStream(bytes));
+        Require(rendered.GetPdfText(0).Contains("수정된 한글"), "Installed original font embeds Korean text");
+        Console.WriteLine("PASS: replacement text uses the installed original font, same style, or Malgun Gothic.");
     }
 
     private static void CheckSentences()

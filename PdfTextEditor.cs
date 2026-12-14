@@ -34,12 +34,15 @@ namespace PDFProcessor
         internal double EffectiveFontSize;
         /// <summary>Reading direction on screen, counter-clockwise degrees snapped to 0/90/180/270.</summary>
         internal int VisualAngle;
+        /// <summary>Type3 fonts measure glyphs in their own units, so widths here are not in 1/1000 em.</summary>
+        internal bool IsType3;
     }
 
     internal sealed partial class PdfTextEditor
     {
         internal readonly PdfDocument Document;
         private readonly Dictionary<int, CSequence> contents = new();
+        private readonly Dictionary<int, List<byte[]>> inlineImages = new();
         private readonly Dictionary<int, List<PdfTextRun>> runs = new();
         private readonly Dictionary<PdfDictionary, FontData> fontCache = new();
 
@@ -68,8 +71,8 @@ namespace PDFProcessor
         {
             if (runs.TryGetValue(pageIndex, out var cached)) return cached;
             var page = Document.Pages[pageIndex];
-            var sequence = ContentReader.ReadContent(page);
-            PrepareStrings(sequence);
+            var sequence = PdfPageContent.Read(page, out var images);
+            inlineImages[pageIndex] = images;
             var result = new List<PdfTextRun>();
             var fonts = page.Resources.Elements.GetDictionary("/Font");
             string currentFont = null;
@@ -147,7 +150,8 @@ namespace PDFProcessor
                         ReverseGlyphs = fontData.Reverse, UnicodeLengths = fontData.UnicodeLengths,
                         CodeLengths = fontData.CodeLengths, FillColor = currentColor, RenderMode = currentMode,
                         EffectiveFontSize = EffectiveSize(currentSize, textMatrix, ctm),
-                        VisualAngle = VisualAngleOf(textMatrix, ctm, pageRotation) });
+                        VisualAngle = VisualAngleOf(textMatrix, ctm, pageRotation),
+                        IsType3 = font.Elements.GetName("/Subtype") == "/Type3" });
                 }
             }
             contents[pageIndex] = sequence;
@@ -310,9 +314,13 @@ namespace PDFProcessor
                 op.Operands[0] = array;
             }
             else op.Operands[op.Operands.Count - 1] = value;
-            Document.Pages[pageIndex].Contents.ReplaceContent(contents[pageIndex]);
+            WriteContent(pageIndex);
             run.Text = replacement;
         }
+
+        /// <summary>Writes the edited content of a page back, keeping its inline images.</summary>
+        private void WriteContent(int pageIndex) =>
+            PdfPageContent.Write(Document.Pages[pageIndex], contents[pageIndex], inlineImages[pageIndex]);
 
         private static IEnumerable<CString> GetStrings(COperator op)
         {
@@ -373,7 +381,7 @@ namespace PDFProcessor
         private static string RawCode(string hex) => new string(Convert.FromHexString(hex).Select(value => (char)value).ToArray());
         private static string Unicode(string hex) => Encoding.BigEndianUnicode.GetString(Convert.FromHexString(hex));
 
-        // PDFsharp 6.1 does not serialize parsed hexadecimal strings. Preserve their bytes explicitly.
+        // Strings created for edits. PdfPageContent writes every string as hexadecimal bytes.
         private sealed class SerializableString : CString
         {
             public override string ToString()
@@ -382,17 +390,6 @@ namespace PDFProcessor
                     ? new byte[] { 0xFE, 0xFF }.Concat(Encoding.BigEndianUnicode.GetBytes(Value)).ToArray()
                     : Value.Select(character => checked((byte)character)).ToArray();
                 return "<" + Convert.ToHexString(bytes) + ">";
-            }
-        }
-
-        private static void PrepareStrings(CSequence sequence)
-        {
-            for (int index = 0; index < sequence.Count; index++)
-            {
-                if (sequence[index] is CString value)
-                    sequence[index] = new SerializableString { Value = value.Value, CStringType = value.CStringType };
-                else if (sequence[index] is COperator op) PrepareStrings(op.Operands);
-                else if (sequence[index] is CArray array) PrepareStrings(array);
             }
         }
 
