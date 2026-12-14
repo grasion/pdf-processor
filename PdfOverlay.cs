@@ -22,6 +22,10 @@ namespace PDFProcessor
         internal int Angle;
         /// <summary>Optional line box index where each paragraph (split by newline) should start.</summary>
         internal List<int> ParagraphAnchors;
+        /// <summary>Line boxes of other text on the page (device points); extra lines must not cover them.</summary>
+        internal IReadOnlyList<RectangleF> Obstacles;
+        /// <summary>Displayed page height in points (0 when unknown); extra lines must stay on the page.</summary>
+        internal float PageHeight;
     }
 
     internal static class PdfOverlay
@@ -53,17 +57,11 @@ namespace PDFProcessor
         internal static void EnsureRenderable(string text, string family, bool bold)
         {
             PdfFontResolver.EnsureInstalled();
-            var info = new PdfFontResolver().ResolveTypeface(family, bold, false)
-                ?? throw new InvalidOperationException("대체 글꼴(맑은 고딕)을 찾을 수 없습니다.");
-            var typeface = new System.Windows.Media.GlyphTypeface(new Uri(info.FaceName));
-            for (int index = 0; index < text.Length; index++)
-            {
-                int code = char.IsSurrogatePair(text, index) ? char.ConvertToUtf32(text, index) : text[index];
-                if (code > 0xFFFF) index++;
-                if (char.IsControl((char)Math.Min(code, 0xFFFF)) || code == ' ') continue;
-                if (!typeface.CharacterToGlyphMap.ContainsKey(code))
-                    throw new InvalidOperationException($"'{char.ConvertFromUtf32(code)}' 글자는 PDF 글꼴로 표시할 수 없어 입력할 수 없습니다.");
-            }
+            if (new PdfFontResolver().ResolveTypeface(family, bold, false) == null)
+                throw new InvalidOperationException("대체 글꼴(맑은 고딕)을 찾을 수 없습니다.");
+            string missing = PdfFontResolver.FirstMissing(family, bold, text);
+            if (missing != null)
+                throw new InvalidOperationException($"'{missing}' 글자는 PDF 글꼴로 표시할 수 없어 입력할 수 없습니다.");
         }
 
         /// <summary>
@@ -129,8 +127,29 @@ namespace PDFProcessor
             string content = text.Text.Replace("\r", "").Replace('\t', ' ').Trim(' ');
             var boxes = lineBoxes.Where(box => box.Width > 0 && box.Height > 0).ToList();
             if (boxes.Count == 0) return false;
-            // Try the original size first, then shrink a little before adding lines below the original area.
-            foreach (double scale in new[] { 1.0, 0.94, 0.88, 0.82, 0.76 })
+            var original = CreateFont(text, text.FontSize);
+            var fitted = Layout(graphics, original, content, boxes, text.ParagraphAnchors, extend: false);
+            if (fitted != null)
+            {
+                Render(graphics, original, text, fitted);
+                return false;
+            }
+            // Keep the original size: continue on new lines below when that space is free.
+            if (text.Angle % 360 == 0 && text.Obstacles != null)
+            {
+                var extended = Layout(graphics, original, content, boxes, text.ParagraphAnchors, extend: true);
+                var added = extended.Select(line => line.Box).Where(box => !boxes.Contains(box)).ToList();
+                bool free = added.All(box => (text.PageHeight <= 0 || box.Bottom <= text.PageHeight - 4) &&
+                    !text.Obstacles.Any(other => RectangleF.Intersect(other, RectangleF.Inflate(box, -0.5f, -box.Height * 0.15f)) is { IsEmpty: false }) &&
+                    !boxes.Any(own => own.IntersectsWith(RectangleF.Inflate(box, -0.5f, -box.Height * 0.15f))));
+                if (free)
+                {
+                    Render(graphics, original, text, extended);
+                    return true;
+                }
+            }
+            // Otherwise shrink a little before adding lines below the original area.
+            foreach (double scale in new[] { 0.94, 0.88, 0.82, 0.76 })
             {
                 var font = CreateFont(text, text.FontSize * scale);
                 var lines = Layout(graphics, font, content, boxes, text.ParagraphAnchors, extend: false);

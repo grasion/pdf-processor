@@ -15,6 +15,8 @@ namespace PDFProcessor
         internal int Length;
         internal RectangleF Bounds;
         internal bool SpaceBefore;
+        /// <summary>Character range of this part in Pdfium's page text, or -1 when it is not known exactly.</summary>
+        internal int TextStart = -1, TextEnd = -1;
         internal string Text => Run.Text.Substring(Start, Length);
     }
 
@@ -89,12 +91,20 @@ namespace PDFProcessor
 
     internal static class PdfSentences
     {
-        internal static bool SameLine(RectangleF first, RectangleF second) =>
-            Math.Abs((first.Top + first.Bottom) / 2 - (second.Top + second.Bottom) / 2) <= Math.Max(first.Height, second.Height) * 0.45;
+        internal static bool SameLine(RectangleF first, RectangleF second)
+        {
+            if (Math.Abs((first.Top + first.Bottom) / 2 - (second.Top + second.Bottom) / 2) <= Math.Max(first.Height, second.Height) * 0.45)
+                return true;
+            // Small marks such as ".", "," or "_" sit on the baseline, far from the centre of the letters around them.
+            var (small, large) = first.Height <= second.Height ? (first, second) : (second, first);
+            float margin = large.Height * 0.25f;
+            return small.Height < large.Height * 0.5f && small.Top >= large.Top - margin && small.Bottom <= large.Bottom + margin;
+        }
 
         internal static List<PdfSentence> Build(PdfDocument rendered, int page, IEnumerable<PdfEditRegion> regions)
         {
             var pieces = new List<PdfSentencePart>();
+            string pageText = rendered.GetPdfText(page) ?? "";
             foreach (var region in regions)
             {
                 string text = region.Run.Text;
@@ -126,13 +136,14 @@ namespace PDFProcessor
                         box = RectangleF.Empty;
                         foreach (var rectangle in rendered.GetTextBounds(new PdfTextSpan(page, region.Span.Offset + begin, end - begin)))
                         {
-                            var device = rendered.RectangleFromPdf(page, rectangle.Bounds);
-                            var normalized = RectangleF.FromLTRB(Math.Min(device.Left, device.Right), Math.Min(device.Top, device.Bottom),
-                                Math.Max(device.Left, device.Right), Math.Max(device.Top, device.Bottom));
+                            var normalized = PdfEditRegions.DeviceBox(rendered, page, rectangle.Bounds);
                             box = box.IsEmpty ? normalized : RectangleF.Union(box, normalized);
                         }
                     }
-                    if (!box.IsEmpty) pieces.Add(new PdfSentencePart { Run = region.Run, Start = begin, Length = end - begin, Bounds = box });
+                    if (box.IsEmpty) return;
+                    var piece = new PdfSentencePart { Run = region.Run, Start = begin, Length = end - begin, Bounds = box };
+                    if (region.Span.Length == text.Length) { piece.TextStart = region.Span.Offset + begin; piece.TextEnd = region.Span.Offset + end; }
+                    pieces.Add(piece);
                 }
             }
 
@@ -144,7 +155,7 @@ namespace PDFProcessor
                 line.Add(piece);
             }
             var sentences = new List<PdfSentence>();
-            PdfSentence current = null;
+            PdfSentence current = null, ended = null;
             float? cellLeft = null; // Set when the current sentence started after a wide gap (a table cell).
             RectangleF previousLine = RectangleF.Empty;
             var orderedLines = lines.OrderBy(parts => parts.Min(part => part.Bounds.Top)).ToList();
@@ -166,6 +177,9 @@ namespace PDFProcessor
                 previousLineText = lineText;
                 foreach (var part in line)
                 {
+                    // A "." directly followed by text ("www.etbs.co.kr", "3.14", "e.g") does not end the sentence.
+                    if (ended != null && current == null && ContinuesAfterDot(pageText, ended.Parts[^1], part)) current = ended;
+                    ended = null;
                     var previous = current?.Parts.LastOrDefault();
                     bool cellGap = previous != null && SameLine(previous.Bounds, part.Bounds) &&
                         part.Bounds.Left - previous.Bounds.Right > Math.Max(28, part.Bounds.Height * 2);
@@ -184,13 +198,78 @@ namespace PDFProcessor
                     if (previous != null)
                         part.SpaceBefore = !SameLine(previous.Bounds, part.Bounds) ||
                             (previous.Run == part.Run && part.Start > previous.Start + previous.Length) ||
-                            part.Bounds.Left - previous.Bounds.Right > Math.Max(1.5, part.Bounds.Height * 0.18);
+                            WordSpace(pageText, previous, part);
                     current.Parts.Add(part);
-                    if (EndsSentence(part.Text)) current = null;
+                    // Checked on the sentence so far, so a separately drawn "1" + "." stays a list number.
+                    if (EndsSentence(current.Text)) { ended = current; current = null; }
                 }
                 previousLine = lineBox;
             }
             return sentences;
+        }
+
+        /// <summary>
+        /// Whether two neighbouring parts on a line are separated by a word space. Gaps between glyph boxes alone are
+        /// unreliable: PDFs that draw every character separately leave small gaps between letters ("노 트북",
+        /// "La pto p"), and Pdfium's text extraction misses Korean word spaces in such files. The decision uses, in order:
+        /// a space glyph in the content, a space in Pdfium's text, and the gap after the previous text's font advance.
+        /// </summary>
+        private static bool WordSpace(string pageText, PdfSentencePart previous, PdfSentencePart part)
+        {
+            int after = previous.Start + previous.Length;
+            if (after < previous.Run.Text.Length && char.IsWhiteSpace(previous.Run.Text[after]) ||
+                part.Start > 0 && char.IsWhiteSpace(part.Run.Text[part.Start - 1])) return true;
+            bool? extracted = ExtractedSpace(pageText, previous, part);
+            if (extracted == true) return true;
+            double? gap = AdvanceGap(previous, part);
+            // Box edges are rounded to whole points and include side bearings, hence the margin over a thin space.
+            if (gap.HasValue) return gap.Value > (extracted == false ? 0.3 : 0.25);
+            return extracted ?? WideGap(previous, part);
+        }
+
+        /// <summary>
+        /// Gap in em between where the previous text ends according to its font widths and where this part starts, or
+        /// null when it cannot be measured (vertical text, Type3 fonts or unmapped glyphs).
+        /// </summary>
+        private static double? AdvanceGap(PdfSentencePart previous, PdfSentencePart part)
+        {
+            var run = previous.Run;
+            double size = Math.Max(run.EffectiveFontSize, part.Run.EffectiveFontSize);
+            if (run.IsType3 || run.VisualAngle != 0 || part.Run.VisualAngle != 0 || run.FontSize <= 0 || size <= 0.5) return null;
+            double width;
+            try { width = PdfTextEditor.MeasureText(run, previous.Text); }
+            catch (Exception) { return null; }
+            if (width <= 0) return null;
+            double scale = run.EffectiveFontSize > 0.5 ? run.EffectiveFontSize / run.FontSize : 1;
+            // Both left edges include a side bearing, which roughly cancels out.
+            return (part.Bounds.Left - (previous.Bounds.Left + width * scale)) / size;
+        }
+
+        /// <summary>
+        /// Whether Pdfium's extracted text has white space between two neighbouring parts. Pdfium decides this from the
+        /// glyph positions and font widths, which is far more reliable than the gap between tight glyph boxes (PDFs that
+        /// draw every character separately would otherwise get a space between most letters: "노 트북", "La pto p").
+        /// Returns null when the parts cannot be located in the extracted text.
+        /// </summary>
+        private static bool? ExtractedSpace(string pageText, PdfSentencePart previous, PdfSentencePart part)
+        {
+            if (previous.TextEnd < 0 || part.TextStart < 0 || part.TextStart < previous.TextEnd ||
+                part.TextStart - previous.TextEnd > 3 || part.TextStart > pageText.Length) return null;
+            string between = pageText.Substring(previous.TextEnd, part.TextStart - previous.TextEnd);
+            if (between.Length == 0) return false;
+            return between.All(char.IsWhiteSpace) ? true : null;
+        }
+
+        private static bool ContinuesAfterDot(string pageText, PdfSentencePart dot, PdfSentencePart next) =>
+            dot.Text.EndsWith('.') && next.Text.Length > 0 && char.IsLetterOrDigit(next.Text[0]) &&
+            SameLine(dot.Bounds, next.Bounds) && next.Bounds.Left - dot.Bounds.Right < Math.Max(2, next.Bounds.Height * 0.5) &&
+            ExtractedSpace(pageText, dot, next) == false;
+
+        /// <summary>Fallback: a gap of about a quarter of the font size between glyph boxes is a word space.</summary>
+        private static bool WideGap(PdfSentencePart previous, PdfSentencePart part)
+        {
+            double size = part.Run.EffectiveFontSize > 0.5 ? part.Run.EffectiveFontSize : Math.Max(part.Bounds.Height, previous.Bounds.Height);
+            return part.Bounds.Left - previous.Bounds.Right > Math.Max(1.5, size * 0.25);
         }
 
         private static bool EndsSentence(string text)

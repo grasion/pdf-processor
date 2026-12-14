@@ -43,6 +43,7 @@ namespace PDFProcessor
             IReadOnlyList<OcrLine> ocrLines = null, ICollection<string> hiddenOcr = null, OcrMode ocrMode = OcrMode.None)
         {
             var result = new PdfEditPreparation { Page = page, Bytes = input };
+            InstalledFonts.Warm();
             try
             {
                 if (request != null)
@@ -126,7 +127,9 @@ namespace PDFProcessor
                     // Preferred path: re-encode the sentence with the original embedded font, keeping layout and font.
                     using var document = PdfReader.Open(new MemoryStream(input), PdfDocumentOpenMode.Modify);
                     var editor = new PdfTextEditor(document);
-                    editor.ReplaceSentence(page, Map(editor, page, sentence, request.SourceRuns), replacement);
+                    // Longer text may use the free space to the right of each line, still in the original font.
+                    editor.ReplaceSentence(page, Map(editor, page, sentence, request.SourceRuns), replacement,
+                        GrowIntoFreeSpace(sentence.LineBounds, request, sentence.Angle));
                     notice = null;
                     return Save(document);
                 }
@@ -161,10 +164,11 @@ namespace PDFProcessor
         {
             var sourceRuns = request.SourceRuns;
             var first = sentence.Parts[0].Run;
-            bool bold = first.FontName?.Contains("Bold", StringComparison.OrdinalIgnoreCase) == true ||
-                first.FontName?.Contains("Black", StringComparison.OrdinalIgnoreCase) == true;
-            string family = PdfFontResolver.PickFamily(first.FontName, replacement);
-            PdfOverlay.EnsureRenderable(replacement, family, bold);
+            bool bold = System.Text.RegularExpressions.Regex.IsMatch(first.FontName ?? "", "Bold|Black|Heavy|Semibold|Demi",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            // The same font installed on this PC when possible, else the closest kind of font, else Malgun Gothic.
+            var font = PdfFontResolver.Choose(first.FontName, replacement, bold);
+            PdfOverlay.EnsureRenderable(replacement, font.Family, font.Bold);
             var lines = sentence.LineBounds;
             var color = first.FillColor;
 
@@ -190,13 +194,14 @@ namespace PDFProcessor
             var (laidOut, anchors) = PreserveLineBreaks(sentence, replacement);
             bool adjusted = PdfOverlay.Draw(document.Pages[page], fills, new OverlayText
             {
-                Lines = GrowIntoFreeSpace(lines, request, sentence.Angle), Text = laidOut, FontSize = sentence.DisplayFontSize, Bold = bold, Color = color, Family = family,
-                Angle = sentence.Angle, ParagraphAnchors = anchors,
+                Lines = GrowIntoFreeSpace(lines, request, sentence.Angle), Text = laidOut, FontSize = sentence.DisplayFontSize, Bold = font.Bold, Color = color, Family = font.Family,
+                Angle = sentence.Angle, ParagraphAnchors = anchors, Obstacles = request.Obstacles, PageHeight = request.PageSize.Height,
             });
-            string fontName = family == PdfFontResolver.DefaultFamily ? "맑은 고딕" : family;
             notice = sentence.IsInvisible
-                ? $"스캔 이미지 위 텍스트를 {WithRo(fontName)} 다시 썼습니다"
-                : $"원본 글꼴에 없는 글자 또는 길이 때문에 {WithRo(fontName)} 다시 썼습니다";
+                ? $"스캔 이미지 위 텍스트를 {WithRo(font.DisplayName)} 다시 썼습니다"
+                : font.SameFont
+                    ? $"PDF에 들어 있는 글꼴에 없는 글자가 있어 PC에 설치된 같은 글꼴({font.DisplayName})로 다시 썼습니다"
+                    : $"원본 글꼴에 없는 글자 또는 길이 때문에 {WithRo(font.DisplayName)} 다시 썼습니다";
             if (adjusted) notice += " · 영역에 맞게 크기/줄을 조정";
             return Save(document);
         }
@@ -279,7 +284,8 @@ namespace PDFProcessor
             using var document = PdfReader.Open(new MemoryStream(input), PdfDocumentOpenMode.Modify);
             bool adjusted = PdfOverlay.Draw(document.Pages[page],
                 new[] { (Inflate(line.Bounds, 0.15f), line.Background) },
-                new OverlayText { Lines = GrowIntoFreeSpace(new List<RectangleF> { line.Bounds }, request, 0), Text = replacement, FontSize = line.FontSize, Color = line.TextColor });
+                new OverlayText { Lines = GrowIntoFreeSpace(new List<RectangleF> { line.Bounds }, request, 0), Text = replacement, FontSize = line.FontSize, Color = line.TextColor,
+                    Obstacles = request.Obstacles, PageHeight = request.PageSize.Height });
             notice = "OCR 텍스트를 맑은 고딕으로 다시 썼습니다" + (adjusted ? " · 영역에 맞게 크기/줄을 조정" : "");
             return Save(document);
         }
@@ -338,9 +344,7 @@ namespace PDFProcessor
 
         private static byte[] Save(PdfSharp.Pdf.PdfDocument document)
         {
-            using var saved = new MemoryStream();
-            document.Save(saved, false);
-            return saved.ToArray();
+            return PdfSaving.SaveToBytes(document);
         }
 
         private static BitmapSource ToBitmapSource(System.Drawing.Image image)

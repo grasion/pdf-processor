@@ -102,10 +102,10 @@ namespace PDFProcessor
             double fontSize = run.DisplayFontSize;
             EditReplacement.Height = Math.Max(48, bounds.Height * editDisplayScale + fontSize * editDisplayScale * 1.6);
             EditReplacement.FontSize = Math.Max(6, fontSize * editDisplayScale);
-            string family = run.IsOcr ? "맑은 고딕" : Regex.Replace((run.FontName ?? "").TrimStart('/'), @"^[A-Z]{6}\+", "");
-            family = Regex.Replace(family, @"[-,](BoldItalic|Bold|Italic|Regular)$", "", RegexOptions.IgnoreCase);
-            var installed = Fonts.SystemFontFamilies.FirstOrDefault(font => font.Source.Equals(family, StringComparison.OrdinalIgnoreCase));
-            EditReplacement.FontFamily = installed ?? new FontFamily("맑은 고딕");
+            string family = run.IsOcr ? "맑은 고딕" : PdfFontResolver.CleanName(run.FontName);
+            var installedFace = run.IsOcr ? null : PdfFontResolver.InstalledFace(run.FontName);
+            string installedFamily = installedFace?.Family;
+            EditReplacement.FontFamily = EditorFontFamily(installedFace);
             EditReplacement.FontWeight = run.FontName.Contains("Bold", StringComparison.OrdinalIgnoreCase) ? FontWeights.Bold : FontWeights.Normal;
             EditReplacement.FontStyle = run.FontName.Contains("Italic", StringComparison.OrdinalIgnoreCase) ? FontStyles.Italic : FontStyles.Normal;
             EditReplacement.Text = run.Text;
@@ -125,7 +125,8 @@ namespace PDFProcessor
                 ? $"OCR 인식 텍스트 · 약 {fontSize:0.#}pt · 맑은 고딕으로 다시 씀"
                 : run.IsInvisible
                     ? $"스캔 이미지의 텍스트 레이어 · 약 {fontSize:0.#}pt"
-                    : $"{family} · {fontSize:0.#}pt · 원본 글꼴 유지 (없는 글자는 맑은 고딕)";
+                    : $"{family} · {fontSize:0.#}pt · 원본 글꼴·크기 유지" +
+                        (installedFamily != null ? " (PC에 같은 글꼴 있음)" : " (없는 글자는 비슷한 글꼴)");
             EditStatusLabel.Text = "문장 편집 중 · Enter 완료 · Shift+Enter 줄바꿈 · Esc 취소";
         }
 
@@ -299,6 +300,25 @@ namespace PDFProcessor
             e.Cancel = true;
             if (editBusy) { EditStatusLabel.Text = "문서 처리 완료 후 닫아주세요."; return; }
             if (await ConfirmEditDiscard()) { editCloseApproved = true; Close(); }
+        }
+
+        /// <summary>
+        /// WPF font for the inline editor box. Names such as "HYHeadLine-Medium" are not family names WPF
+        /// knows, so the family is loaded from the installed font file itself.
+        /// </summary>
+        private static FontFamily EditorFontFamily(InstalledFontFace face)
+        {
+            if (face == null) return new FontFamily("맑은 고딕");
+            try
+            {
+                var families = Fonts.GetFontFamilies(face.Path);
+                var match = families.FirstOrDefault(f => f.FamilyNames.Values.Any(n =>
+                    face.FamilyNames.Contains(InstalledFonts.Normalize(n)) || InstalledFonts.Normalize(n) == InstalledFonts.Normalize(face.Family)))
+                    ?? families.FirstOrDefault();
+                if (match != null) return match;
+            }
+            catch (Exception) { }
+            return new FontFamily(face.Family);
         }
     }
 }
